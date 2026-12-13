@@ -1,6 +1,10 @@
 // CLEO-style file loader for GTA SA iOS (non-jailbreak, injected dylib).
 // Redirects the game's read-only file opens to Documents/CLEO/<same file name>
 // when such a file exists. Anything not found falls through to the original.
+// CLEO_MODE: 0 = do nothing (injection test), 1 = mkdir+log only, 2 = full loader.
+#ifndef CLEO_MODE
+#define CLEO_MODE 2
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -136,6 +140,9 @@ static int my_stat(const char *path, struct stat *st) {
 }
 
 __attribute__((constructor)) static void cleo_init(void) {
+#if CLEO_MODE == 0
+    return;
+#endif
     const char *home = getenv("HOME");
     if (!home) return;
     snprintf(g_dir, sizeof g_dir, "%s/Documents/CLEO", home);
@@ -145,6 +152,10 @@ __attribute__((constructor)) static void cleo_init(void) {
     real_fopen = (FILE * (*)(const char *, const char *)) dlsym(RTLD_DEFAULT, "fopen");
     real_stat = (int (*)(const char *, struct stat *))dlsym(RTLD_DEFAULT, "stat");
     if (!real_fopen || !real_stat) return;  // do nothing rather than break the game
+#if CLEO_MODE == 1
+    log_line("passive mode ready (no hooks), dir=%s", g_dir);
+    return;
+#endif
     struct rebinding r[] = {
         {"fopen", (void *)my_fopen, NULL},
         {"stat", (void *)my_stat, NULL},
