@@ -139,6 +139,12 @@ static int my_stat(const char *path, struct stat *st) {
     return rc;
 }
 
+static int marker(const char *name) {
+    char p[1100];
+    snprintf(p, sizeof p, "%s/%s", g_dir, name);
+    return access(p, F_OK) == 0;
+}
+
 __attribute__((constructor)) static void cleo_init(void) {
 #if CLEO_MODE == 0
     return;
@@ -156,19 +162,27 @@ __attribute__((constructor)) static void cleo_init(void) {
     log_line("passive mode ready (no hooks), dir=%s", g_dir);
     return;
 #endif
-    struct rebinding r[] = {
-        {"fopen", (void *)my_fopen, NULL},
-        {"stat", (void *)my_stat, NULL},
-    };
-    rebind_symbols(r, 2);
-    struct sigaction sa;
-    memset(&sa, 0, sizeof sa);
-    sa.sa_sigaction = crash_handler;
-    sa.sa_flags = SA_SIGINFO;
-    sigaction(SIGSEGV, &sa, NULL);
-    sigaction(SIGBUS, &sa, NULL);
-    sigaction(SIGABRT, &sa, NULL);
-    sigaction(SIGILL, &sa, NULL);
-    log_line("loader v3 ready, dir=%s", g_dir);
+    // Runtime switches for debugging: create an empty FOLDER with one of these
+    // names inside Documents/CLEO (Files app can do that) to turn a part off.
+    int off_fopen = marker("no_fopen");
+    int off_stat = marker("no_stat");
+    int off_sig = marker("no_signal");
+    struct rebinding r[2];
+    int nr = 0;
+    if (!off_fopen) r[nr++] = (struct rebinding){"fopen", (void *)my_fopen, NULL};
+    if (!off_stat) r[nr++] = (struct rebinding){"stat", (void *)my_stat, NULL};
+    if (nr) rebind_symbols(r, nr);
+    if (!off_sig) {
+        struct sigaction sa;
+        memset(&sa, 0, sizeof sa);
+        sa.sa_sigaction = crash_handler;
+        sa.sa_flags = SA_SIGINFO;
+        sigaction(SIGSEGV, &sa, NULL);
+        sigaction(SIGBUS, &sa, NULL);
+        sigaction(SIGABRT, &sa, NULL);
+        sigaction(SIGILL, &sa, NULL);
+    }
+    log_line("loader v4 ready, dir=%s fopen=%d stat=%d signal=%d", g_dir, !off_fopen,
+             !off_stat, !off_sig);
 }
 #endif
