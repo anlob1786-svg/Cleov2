@@ -12,6 +12,10 @@
 #include <sys/types.h>
 
 #ifndef HOST_TEST
+#include <signal.h>
+#include <stdint.h>
+#include <execinfo.h>
+#include <mach-o/dyld.h>
 #include "fishhook.h"
 #endif
 
@@ -49,6 +53,22 @@ int resolve_override(const char *dir, const char *path, const char *mode,
 }
 
 #ifndef HOST_TEST
+static int g_trace_left = 400;  // log the first N opens, to see how the game reads files
+
+static void crash_handler(int sig, siginfo_t *si, void *uc) {
+    (void)uc;
+    void *bt[32];
+    int n = backtrace(bt, 32);
+    intptr_t slide = _dyld_get_image_vmaddr_slide(0);
+    log_line("CRASH sig=%d fault_addr=%p slide=0x%lx", sig, si ? si->si_addr : 0,
+             (unsigned long)slide);
+    for (int i = 0; i < n; i++)
+        log_line("  bt[%d] addr=%p unslid=0x%lx", i, bt[i],
+                 (unsigned long)((uintptr_t)bt[i] - (uintptr_t)slide));
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
 static FILE *my_fopen(const char *path, const char *mode) {
     char alt[1200];
     if (resolve_override(g_dir, path, mode, alt, sizeof alt)) {
@@ -58,7 +78,13 @@ static FILE *my_fopen(const char *path, const char *mode) {
             return f;
         }
     }
-    return orig_fopen(path, mode);
+    FILE *r = orig_fopen(path, mode);
+    if (g_trace_left > 0) {
+        g_trace_left--;
+        log_line("fopen %s [%s] -> %s", path ? path : "(null)", mode ? mode : "(null)",
+                 r ? "ok" : "FAIL");
+    }
+    return r;
 }
 
 static int my_stat(const char *path, struct stat *st) {
@@ -81,6 +107,14 @@ __attribute__((constructor)) static void cleo_init(void) {
         {"stat", (void *)my_stat, (void **)&orig_stat},
     };
     rebind_symbols(r, 2);
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = crash_handler;
+    sa.sa_flags = SA_SIGINFO;
+    sigaction(SIGSEGV, &sa, NULL);
+    sigaction(SIGBUS, &sa, NULL);
+    sigaction(SIGABRT, &sa, NULL);
+    sigaction(SIGILL, &sa, NULL);
     log_line("loader ready, dir=%s fopen_hooked=%d stat_hooked=%d", g_dir,
              orig_fopen != NULL, orig_stat != NULL);
 }
