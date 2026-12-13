@@ -1,17 +1,18 @@
 // CLEO-style file loader for GTA SA iOS (non-jailbreak, injected dylib).
 // Redirects the game's read-only file opens to Documents/CLEO/<same file name>
-// when such a file exists. Drop a compiled mainV1.scm there to replace the
-// game's main script without repacking the IPA. Anything not found falls
-// through to the original file, so the game still runs untouched.
+// when such a file exists. Anything not found falls through to the original.
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdarg.h>
 #include <unistd.h>
+#include <errno.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 
 #ifndef HOST_TEST
+#include <dirent.h>
+#include <dlfcn.h>
 #include <signal.h>
 #include <stdint.h>
 #include <execinfo.h>
@@ -20,21 +21,24 @@
 #endif
 
 static char g_dir[1024];
-static FILE *(*orig_fopen)(const char *, const char *);
-static int (*orig_stat)(const char *, struct stat *);
+static FILE *(*real_fopen)(const char *, const char *);
+static int (*real_stat)(const char *, struct stat *);
 
 static void log_line(const char *fmt, ...) {
-    if (!g_dir[0] || !orig_fopen) return;
+    if (!g_dir[0] || !real_fopen) return;
+    int saved = errno;
     char p[1100];
     snprintf(p, sizeof p, "%s/cleo_loader.log", g_dir);
-    FILE *f = orig_fopen(p, "a");
-    if (!f) return;
-    va_list ap;
-    va_start(ap, fmt);
-    vfprintf(f, fmt, ap);
-    va_end(ap);
-    fputc('\n', f);
-    fclose(f);
+    FILE *f = real_fopen(p, "a");
+    if (f) {
+        va_list ap;
+        va_start(ap, fmt);
+        vfprintf(f, fmt, ap);
+        va_end(ap);
+        fputc('\n', f);
+        fclose(f);
+    }
+    errno = saved;
 }
 
 // Returns 1 and fills `out` when Documents/CLEO/<basename(path)> exists.
@@ -53,7 +57,8 @@ int resolve_override(const char *dir, const char *path, const char *mode,
 }
 
 #ifndef HOST_TEST
-static int g_trace_left = 400;  // log the first N opens, to see how the game reads files
+static int g_trace_fopen = 300;
+static int g_trace_stat = 100;
 
 static void crash_handler(int sig, siginfo_t *si, void *uc) {
     (void)uc;
@@ -69,20 +74,46 @@ static void crash_handler(int sig, siginfo_t *si, void *uc) {
     raise(sig);
 }
 
+// On a failed open, record why and what the containing folder really holds.
+static void diag_fail(const char *path) {
+    int err = errno;
+    log_line("  errno=%d (%s)", err, strerror(err));
+    char dir[1100];
+    snprintf(dir, sizeof dir, "%s", path);
+    char *sl = strrchr(dir, '/');
+    if (sl) *sl = 0;
+    DIR *d = opendir(dir);
+    if (!d) {
+        log_line("  opendir(%s) failed errno=%d", dir, errno);
+    } else {
+        struct dirent *e;
+        int n = 0;
+        while ((e = readdir(d)) && n < 60) {
+            log_line("  ls: %s", e->d_name);
+            n++;
+        }
+        closedir(d);
+    }
+    errno = err;
+}
+
 static FILE *my_fopen(const char *path, const char *mode) {
     char alt[1200];
     if (resolve_override(g_dir, path, mode, alt, sizeof alt)) {
-        FILE *f = orig_fopen(alt, mode);
+        FILE *f = real_fopen(alt, mode);
         if (f) {
             log_line("fopen override: %s -> %s", path, alt);
             return f;
         }
     }
-    FILE *r = orig_fopen(path, mode);
-    if (g_trace_left > 0) {
-        g_trace_left--;
+    FILE *r = real_fopen(path, mode);
+    if (g_trace_fopen > 0) {
+        int err = errno;
+        g_trace_fopen--;
         log_line("fopen %s [%s] -> %s", path ? path : "(null)", mode ? mode : "(null)",
                  r ? "ok" : "FAIL");
+        if (!r && path) diag_fail(path);
+        errno = err;
     }
     return r;
 }
@@ -90,11 +121,18 @@ static FILE *my_fopen(const char *path, const char *mode) {
 static int my_stat(const char *path, struct stat *st) {
     char alt[1200];
     if (resolve_override(g_dir, path, NULL, alt, sizeof alt) &&
-        orig_stat(alt, st) == 0) {
+        real_stat(alt, st) == 0) {
         log_line("stat override: %s -> %s", path, alt);
         return 0;
     }
-    return orig_stat(path, st);
+    int rc = real_stat(path, st);
+    if (g_trace_stat > 0) {
+        int err = errno;
+        g_trace_stat--;
+        log_line("stat %s -> %d", path ? path : "(null)", rc);
+        errno = err;
+    }
+    return rc;
 }
 
 __attribute__((constructor)) static void cleo_init(void) {
@@ -102,9 +140,14 @@ __attribute__((constructor)) static void cleo_init(void) {
     if (!home) return;
     snprintf(g_dir, sizeof g_dir, "%s/Documents/CLEO", home);
     mkdir(g_dir, 0755);
+    // Call the real functions directly instead of fishhook's saved pointers
+    // (a lazy-bound slot would hand back a stub helper, not the function).
+    real_fopen = (FILE * (*)(const char *, const char *)) dlsym(RTLD_DEFAULT, "fopen");
+    real_stat = (int (*)(const char *, struct stat *))dlsym(RTLD_DEFAULT, "stat");
+    if (!real_fopen || !real_stat) return;  // do nothing rather than break the game
     struct rebinding r[] = {
-        {"fopen", (void *)my_fopen, (void **)&orig_fopen},
-        {"stat", (void *)my_stat, (void **)&orig_stat},
+        {"fopen", (void *)my_fopen, NULL},
+        {"stat", (void *)my_stat, NULL},
     };
     rebind_symbols(r, 2);
     struct sigaction sa;
@@ -115,7 +158,6 @@ __attribute__((constructor)) static void cleo_init(void) {
     sigaction(SIGBUS, &sa, NULL);
     sigaction(SIGABRT, &sa, NULL);
     sigaction(SIGILL, &sa, NULL);
-    log_line("loader ready, dir=%s fopen_hooked=%d stat_hooked=%d", g_dir,
-             orig_fopen != NULL, orig_stat != NULL);
+    log_line("loader v3 ready, dir=%s", g_dir);
 }
 #endif
